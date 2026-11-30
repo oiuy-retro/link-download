@@ -41,3 +41,7 @@ Open copies live on the [Issues](https://github.com/oiuy-retro/link-download/iss
 ## Time left seconds
 
 [#41](https://github.com/oiuy-retro/link-download/issues/41). Time left had been rounded to the nearest minute. Seconds stay, in the same form as before: 05H:10M:00S and 12D:05H:05M:04S. Items per minute is unchanged.
+
+## Title and album boxes vanish after a long scroll
+
+[#45](https://github.com/oiuy-retro/link-download/issues/45). With a lot of albums, the Titles page and the Metadata page grow past the point where Windows will place a child window. Title boxes and album boxes past that line never appear, so those tags cannot be edited. Dragging the scrollbar on a very tall page also wraps, because the scroll message only carries 16 bits of the thumb position. This branch builds the page in bands that stay inside the limit, and reads the full thumb position. Typed titles, albums, and artists are kept when a new band is built.

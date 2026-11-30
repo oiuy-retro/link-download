@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, CW_USEDEFAULT, DI_NORMAL, EN_CHANGE, EN_KILLFOCUS, GW_CHILD, GW_HWNDNEXT, GWL_STYLE,
     GWLP_ID, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
     HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IMAGE_ICON, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SM_CXFRAME, SM_CXPADDEDBORDER,
+    NCCALCSIZE_PARAMS, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SM_CXFRAME, SM_CXPADDEDBORDER,
     SM_CXSCREEN, SM_CYFRAME, SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_CHAR, WM_GETTEXT, WM_GETTEXTLENGTH, WM_HSCROLL, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -120,6 +120,13 @@ const ID_TITLE_SAME_ALL: i32 = 21000;
 const ID_TITLE_FIELD: i32 = 22000;
 const ID_TITLE_SAME: i32 = 43000;
 const GROUP_LIMIT: usize = 1000;
+/// Windows clamps a child window to signed 16-bit screen coordinates. A title
+/// box or an album box placed past that line is stuck at 32767 and never appears.
+/// One band of the page stays well under the limit, including when this window
+/// sits far down a tall desktop. The next band is built when the view leaves it.
+const BAND_LIMIT: i32 = 16000;
+/// Start the next band this many pixels before the view runs off the one on screen.
+const BAND_EDGE: i32 = 2000;
 /// Posted by a Names list while its in-place editor is being typed in. WPARAM is the list.
 const WM_LIVE_NAME: u32 = WM_APP + 1;
 /// LVM_GETEDITCONTROL
@@ -217,6 +224,51 @@ fn fill_page_height(has_fill: bool, view_h: i32, built: i32) -> i32 {
     if has_fill { view_h } else { built }
 }
 
+/// A control whose top is inside the band is created. Others wait until the view reaches them.
+fn control_in_band(y: i32, origin: i32, limit: i32) -> bool {
+    y >= origin && y < origin + limit
+}
+
+/// Where the current band starts so the viewport has room to move inside it.
+fn band_origin_for(scroll: i32, view: i32, content: i32, limit: i32, edge: i32) -> i32 {
+    let view = view.max(1);
+    let content = content.max(view);
+    let scroll = scroll.clamp(0, content - view);
+    if content <= limit {
+        return 0;
+    }
+    let slack = edge.min((limit - view).max(0) / 3).max(0);
+    (scroll - slack).max(0)
+}
+
+/// The mounted controls cover the viewport, with room to scroll before the next rebuild.
+fn band_covers(scroll: i32, view: i32, content: i32, origin: i32, limit: i32, edge: i32) -> bool {
+    let view = view.max(1);
+    if content <= limit {
+        return origin == 0;
+    }
+    let scroll = scroll.max(0);
+    if scroll < origin {
+        return false;
+    }
+    if origin > 0 && scroll < origin + edge {
+        return false;
+    }
+    let end = origin + limit;
+    if end >= content {
+        return true;
+    }
+    scroll + view <= end - edge
+}
+
+/// Sheet position and height for this band. Both stay inside the 16-bit window limit.
+fn sheet_place(scroll: i32, origin: i32, content: i32, view: i32, limit: i32) -> (i32, i32) {
+    let view = view.max(1);
+    let origin = origin.max(0);
+    let span = (content - origin).max(view).min(limit.max(view)).max(1);
+    (origin - scroll.max(0), span)
+}
+
 /// Height of the page host: inner area below the caption, minus the title strip and the Back/Next bar.
 fn chrome_view_h(inner_bottom: i32, caption_bottom: i32, header: i32, bar: i32) -> i32 {
     (inner_bottom - caption_bottom - header - bar).max(1)
@@ -258,6 +310,11 @@ fn layout_page(kids: &[BoxSpec], host_w: i32, view_h: i32) -> Vec<(i32, i32, i32
         .collect()
 }
 
+struct HeldFocus {
+    id: i32,
+    sel: Option<(i32, i32)>,
+}
+
 fn boxes_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
     let (ax, ay, aw, ah) = a;
     let (bx, by, bw, bh) = b;
@@ -284,6 +341,8 @@ struct App {
     links: String,
     kids: Vec<Kid>,
     scroll: i32,
+    /// Logical y of the first control kept on the sheet. The rest of a tall page is built when scrolled here.
+    band_origin: i32,
     content_height: i32,
     groups: Vec<crate::model::Group>,
     name_tools: Vec<TextTools>,
@@ -929,6 +988,7 @@ impl App {
             links: String::new(),
             kids: Vec::new(),
             scroll: 0,
+            band_origin: 0,
             content_height: 0,
             groups: Vec::new(),
             name_tools: Vec::new(),
@@ -1017,6 +1077,9 @@ impl App {
                     self.update_scroll();
                     self.place();
                     self.place_sheet();
+                    if self.needs_new_band() {
+                        self.retarget_band();
+                    }
                     unsafe { SendMessageW(self.host, 0x000B, WPARAM(1), LPARAM(0)); }
                     self.redraw();
                 }
@@ -1369,7 +1432,12 @@ impl App {
         self.live_edit = None;
         self.clear_kids();
         self.scroll = 0;
+        self.band_origin = 0;
         self.list_scroll = 0;
+        self.mount_page();
+    }
+
+    fn mount_page(&mut self) {
         let bottom = match self.page {
             0 => self.build_options(),
             1 => self.build_links(),
@@ -1820,7 +1888,7 @@ impl App {
         // LVS_REPORT | LVS_EDITLABELS | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER
         let bits = 0x40000000 | 0x10000000 | 0x10000 | 0x02000000 | 0x00800000 | 0x0001 | 0x0200 | 0x0004 | 0x0008 | 0x8000;
         let list = self.make(self.host, "SysListView32", "", bits, 0x200, x, y, w, h, id, 0);
-        if (ID_LIST..ID_ALBUM).contains(&id) {
+        if !list.0.is_null() && (ID_LIST..ID_ALBUM).contains(&id) {
             // The in-place editor reports each change to the list, not to us. Listen there.
             unsafe { let _ = SetWindowSubclass(list, Some(name_list_proc), 1, 0); }
         }
@@ -1832,7 +1900,12 @@ impl App {
         let text_w = wide(text);
         // Page controls live on the sheet. Callers still pass the viewport as parent.
         let on_page = parent == self.host;
+        // A tall page is built in bands. Controls outside this band are created when the view reaches them.
+        if on_page && !control_in_band(y, self.band_origin, BAND_LIMIT) {
+            return HWND(std::ptr::null_mut());
+        }
         let parent = if on_page && !self.sheet.0.is_null() { self.sheet } else { parent };
+        let placed_y = if on_page { y - self.band_origin } else { y };
         IN_CALLBACK.set(true);
         let hwnd = unsafe {
             CreateWindowExW(
@@ -1841,7 +1914,7 @@ impl App {
                 PCWSTR(text_w.as_ptr()),
                 windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style),
                 x,
-                y,
+                placed_y,
                 w.max(1),
                 h.max(1),
                 parent,
@@ -1852,6 +1925,9 @@ impl App {
             .unwrap_or_default()
         };
         IN_CALLBACK.set(false);
+        if hwnd.0.is_null() {
+            return hwnd;
+        }
         unsafe {
             SendMessageW(hwnd, WM_SETFONT, WPARAM(font_bits(self.font)), LPARAM(1));
             let _ = SetWindowTheme(hwnd, w!(""), w!(""));
@@ -1877,6 +1953,9 @@ impl App {
     }
 
     fn set_anchor(&mut self, hwnd: HWND, anchor: Anchor) {
+        if hwnd.0.is_null() {
+            return;
+        }
         if let Some(kid) = self.kids.iter_mut().rev().find(|kid| kid.hwnd == hwnd) {
             kid.anchor = anchor;
         }
@@ -1884,6 +1963,9 @@ impl App {
 
     /// Changes a page control's size after it was made, keeping its layout record in step.
     fn resize_kid(&mut self, hwnd: HWND, w: i32, h: i32) {
+        if hwnd.0.is_null() {
+            return;
+        }
         let view_h = self.view_h().max(1);
         if let Some(kid) = self.kids.iter_mut().rev().find(|kid| kid.hwnd == hwnd) {
             if kid.h == h && kid.w == w {
@@ -1893,7 +1975,7 @@ impl App {
             kid.h = h;
             let in_view = kid.y >= 0 && kid.y + h <= view_h + 2;
             kid.bottom = if in_view { view_h - (kid.y + h) } else { 0 };
-            unsafe { let _ = MoveWindow(hwnd, kid.x, kid.y, w, h, false); }
+            unsafe { let _ = MoveWindow(hwnd, kid.x, kid.y - self.band_origin, w, h, false); }
         }
     }
 
@@ -1908,6 +1990,7 @@ impl App {
         if self.kids.iter().any(|kid| kid.anchor == Anchor::Fill) {
             self.content_height = self.view_h();
             self.scroll = 0;
+            self.band_origin = 0;
         }
     }
 
@@ -1935,12 +2018,14 @@ impl App {
         let specs: Vec<BoxSpec> = self.kids.iter().map(Kid::spec).collect();
         let boxes = layout_page(&specs, host_w, view_h);
         // Positions are on the sheet. Scrolling moves the sheet, not each control.
+        // The stored y is the page position. On the sheet it is relative to this band,
+        // so a long page never places a box past the Windows coordinate limit.
         for (kid, (x, y, w, h)) in self.kids.iter().zip(boxes) {
             let class = class_name(kid.hwnd);
             // A progress bar is a little shorter than its slot when the slot is
             // not an exact run of blocks, so the gaps stay equal.
             let width = if class == "LinkProgressBar" { bar_outer(w).max(1) } else { w };
-            unsafe { let _ = MoveWindow(kid.hwnd, x, y, width, h, false); }
+            unsafe { let _ = MoveWindow(kid.hwnd, x, y - self.band_origin, width, h, false); }
             if class == "SysListView32" {
                 // LVM_SETCOLUMNWIDTH. Fit the column to the inside of the list, so a guessed
                 // width can never be wider than the list and add a sideways scroll bar.
@@ -1963,8 +2048,8 @@ impl App {
             return;
         }
         let w = self.host_width().max(1);
-        let h = self.content_height.max(self.view_h()).max(1);
-        unsafe { let _ = MoveWindow(self.sheet, 0, -self.scroll, w, h, true); }
+        let (y, h) = sheet_place(self.scroll, self.band_origin, self.content_height, self.view_h(), BAND_LIMIT);
+        unsafe { let _ = MoveWindow(self.sheet, 0, y, w, h, true); }
     }
 
     fn create_sheet(&self) -> HWND {
@@ -2027,7 +2112,9 @@ impl App {
             1 => next += self.s(18),
             2 => next -= view,
             3 => next += view,
-            5 | 4 => next = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            // The thumb position in this message is 16 bits and wraps on a tall page.
+            // GetScrollInfo returns the full position.
+            5 | 4 => next = self.scroll_track(),
             6 => next = 0,
             7 => next = max_scroll,
             _ => {}
@@ -2066,7 +2153,85 @@ impl App {
         self.shift_kids();
     }
 
-    fn shift_kids(&self) {
+    fn scroll_track(&self) -> i32 {
+        let mut info = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_TRACKPOS,
+            nMin: 0,
+            nMax: 0,
+            nPage: 0,
+            nPos: 0,
+            nTrackPos: 0,
+        };
+        if unsafe { GetScrollInfo(self.host, SB_VERT, &mut info) }.is_err() {
+            return self.scroll;
+        }
+        info.nTrackPos
+    }
+
+    fn needs_new_band(&self) -> bool {
+        !band_covers(self.scroll, self.view_h(), self.content_height, self.band_origin, BAND_LIMIT, BAND_EDGE)
+    }
+
+    /// The view has left the controls on the sheet. Save what was typed, then build the band under the view.
+    fn retarget_band(&mut self) {
+        let focus = self.page_focus();
+        self.harvest();
+        self.live_edit = None;
+        self.clear_kids();
+        self.band_origin = band_origin_for(self.scroll, self.view_h(), self.content_height, BAND_LIMIT, BAND_EDGE);
+        self.mount_page();
+        self.restore_page_focus(focus);
+    }
+
+    fn page_focus(&self) -> Option<HeldFocus> {
+        let focus = unsafe { GetFocus() };
+        if focus.0.is_null() || !self.kids.iter().any(|kid| kid.hwnd == focus) {
+            return None;
+        }
+        let sel = if class_name(focus) == "Edit" {
+            let mut start = 0i32;
+            let mut end = 0i32;
+            unsafe {
+                SendMessageW(
+                    focus,
+                    0x00B0,
+                    WPARAM(&mut start as *mut i32 as usize),
+                    LPARAM(&mut end as *mut i32 as isize),
+                );
+            }
+            Some((start, end))
+        } else {
+            None
+        };
+        Some(HeldFocus { id: child_id(focus), sel })
+    }
+
+    fn restore_page_focus(&self, held: Option<HeldFocus>) {
+        let Some(held) = held else {
+            return;
+        };
+        let Ok(hwnd) = child(self.pane(), held.id) else {
+            return;
+        };
+        if hwnd.0.is_null() {
+            return;
+        }
+        unsafe { let _ = SetFocus(hwnd); }
+        if let Some((start, end)) = held.sel {
+            unsafe { SendMessageW(hwnd, 0x00B1, WPARAM(start as usize), LPARAM(end as isize)); }
+        }
+    }
+
+    fn shift_kids(&mut self) {
+        if self.needs_new_band() {
+            // Freeze across the rebuild so the old boxes do not flash away one at a time.
+            unsafe { SendMessageW(self.host, 0x000B, WPARAM(0), LPARAM(0)); }
+            self.retarget_band();
+            unsafe { SendMessageW(self.host, 0x000B, WPARAM(1), LPARAM(0)); }
+            self.redraw();
+            return;
+        }
         // One window moves. The controls stay put on it, so scrolling cannot leave their old picture behind.
         self.place_sheet();
         self.update_scroll();
@@ -2709,8 +2874,19 @@ impl App {
     fn read_names(&mut self) {
         let pane = self.pane();
         for (group_index, group) in self.groups.iter_mut().enumerate() {
-            if let Ok(list) = child(pane, ID_LIST + group_index as i32) {
-                for (index, item) in group.items.iter_mut().enumerate() {
+            let Ok(list) = child(pane, ID_LIST + group_index as i32) else {
+                continue;
+            };
+            if list.0.is_null() {
+                continue;
+            }
+            // A name being typed lives in the editor. The list row still has the old text until the edit ends.
+            let edit = unsafe { HWND(SendMessageW(list, LVM_GETEDITCONTROL, WPARAM(0), LPARAM(0)).0 as *mut _) };
+            let editing = if edit.0.is_null() { -1 } else { list_focus_index(list) };
+            for (index, item) in group.items.iter_mut().enumerate() {
+                if editing == index as i32 {
+                    item.title = get_text(edit);
+                } else {
                     item.title = list_text(list, index as i32);
                 }
             }
@@ -2722,6 +2898,10 @@ impl App {
         self.fit_tools();
         let titles = self.page == 3;
         for index in 0..self.groups.len().min(GROUP_LIMIT) {
+            // A group that is not on screen keeps the tools it already has.
+            if mounted_text(self.pane(), ID_REMOVE + index as i32).is_none() {
+                continue;
+            }
             let tools = self.tools_of(index);
             if titles {
                 self.title_tools[index] = tools;
@@ -2762,13 +2942,22 @@ impl App {
         if !names::tools_ready(&tools) {
             return;
         }
-        let Ok(list) = child(self.pane(), ID_LIST + group as i32) else {
-            return;
+        let list = child(self.pane(), ID_LIST + group as i32).ok().filter(|hwnd| !hwnd.0.is_null());
+        let count = if let Some(list) = list {
+            unsafe { SendMessageW(list, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)).0.max(0) as usize }
+        } else {
+            self.groups.get(group).map(|group| group.items.len()).unwrap_or(0)
         };
-        let count = unsafe { SendMessageW(list, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)).0.max(0) as usize };
         for index in 0..count {
-            let next = names::apply_tools(&list_text(list, index as i32), &tools);
-            set_list_text(list, index as i32, &next);
+            let current = if let Some(list) = list {
+                list_text(list, index as i32)
+            } else {
+                self.groups.get(group).and_then(|group| group.items.get(index)).map(|item| item.title.clone()).unwrap_or_default()
+            };
+            let next = names::apply_tools(&current, &tools);
+            if let Some(list) = list {
+                set_list_text(list, index as i32, &next);
+            }
             if let Some(item) = self.groups.get_mut(group).and_then(|group| group.items.get_mut(index)) {
                 item.title = next;
             }
@@ -2793,15 +2982,13 @@ impl App {
                 continue;
             }
             let id = ID_TITLE_FIELD + (start + index) as i32;
-            let Ok(hwnd) = child(self.pane(), id) else {
-                continue;
-            };
-            if hwnd.0.is_null() {
-                continue;
-            }
-            let next = names::apply_tools(&get_text(hwnd), &tools);
+            // A row that has not been built yet still has its title in the model.
+            let current = mounted_text(self.pane(), id).unwrap_or_else(|| self.groups[group].items[index].meta_title.clone());
+            let next = names::apply_tools(&current, &tools);
             self.groups[group].items[index].meta_title = next.clone();
-            set_text(hwnd, &next);
+            if let Ok(hwnd) = child(self.pane(), id) {
+                set_text(hwnd, &next);
+            }
         }
         if group < self.title_tools.len() {
             self.title_tools[group] = tools;
@@ -2867,9 +3054,7 @@ impl App {
     /// Delete Invalid Characters: every name in this list that the warning line flags is cleaned with
     /// `paths::fix_name`. Legal names and blocked videos are left alone.
     fn fix_names(&mut self, group: usize) {
-        let Ok(list) = child(self.pane(), ID_LIST + group as i32) else {
-            return;
-        };
+        let list = child(self.pane(), ID_LIST + group as i32).ok().filter(|hwnd| !hwnd.0.is_null());
         let Some(source) = self.groups.get_mut(group) else {
             return;
         };
@@ -2879,16 +3064,22 @@ impl App {
             }
             let next = paths::fix_name(&item.title, &item.original_title);
             if next != item.title {
-                set_list_text(list, index as i32, &next);
+                if let Some(list) = list {
+                    set_list_text(list, index as i32, &next);
+                }
                 item.title = next;
             }
         }
-        unsafe { let _ = InvalidateRect(list, None, true); }
+        if let Some(list) = list {
+            unsafe { let _ = InvalidateRect(list, None, true); }
+        }
         let focus = unsafe { GetFocus() };
         self.refresh_nav();
         // The button greys out once nothing is left to fix. Keep the keyboard on the list then.
-        if !focus.0.is_null() && unsafe { IsWindowEnabled(focus).0 } == 0 {
-            unsafe { let _ = SetFocus(list); }
+        if let Some(list) = list {
+            if !focus.0.is_null() && unsafe { IsWindowEnabled(focus).0 } == 0 {
+                unsafe { let _ = SetFocus(list); }
+            }
         }
     }
 
@@ -2954,10 +3145,14 @@ impl App {
         let pane = self.pane();
         let mut flat = 0usize;
         for (group_index, group) in self.groups.iter_mut().enumerate() {
-            group.album = text_of(pane, ID_ALBUM + group_index as i32).trim().to_string();
+            // Missing boxes are not on this band. Leave the saved album and artists alone.
+            if let Some(album) = mounted_text(pane, ID_ALBUM + group_index as i32) {
+                group.album = album.trim().to_string();
+            }
             for item in &mut group.items {
-                let text = text_of(pane, ID_ARTIST + flat as i32);
-                item.artists = text.lines().map(|line| line.trim().to_string()).filter(|line| !line.is_empty()).collect();
+                if let Some(text) = mounted_text(pane, ID_ARTIST + flat as i32) {
+                    item.artists = text.lines().map(|line| line.trim().to_string()).filter(|line| !line.is_empty()).collect();
+                }
                 flat += 1;
             }
         }
@@ -3796,6 +3991,9 @@ fn list_height(frame: i32, header: i32, row: i32, rows: i32) -> i32 {
 }
 
 fn fill_titles(list: HWND, titles: &[String], width: i32) {
+    if list.0.is_null() {
+        return;
+    }
     let mut title = wide("File name");
     let column = LVCOLUMNW {
         mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
@@ -3823,6 +4021,9 @@ fn fill_titles(list: HWND, titles: &[String], width: i32) {
 /// Puts the problem line on the Names page warning label. The label keeps how many
 /// characters at the start are the file name, so only those get the bold marks.
 fn show_name_error(label: HWND, items: &[crate::model::Item]) {
+    if label.0.is_null() {
+        return;
+    }
     let (name, line) = paths::first_name_problem(items).unwrap_or_default();
     unsafe { SetWindowLongPtrW(label, GWLP_USERDATA, name.chars().count() as isize); }
     if get_text(label) == line {
@@ -5236,7 +5437,20 @@ fn parse_u32(text: &str, fallback: u32) -> u32 {
 }
 
 fn set_id(hwnd: HWND, id: i32) {
+    if hwnd.0.is_null() {
+        return;
+    }
     unsafe { SetWindowLongPtrW(hwnd, GWLP_ID, id as isize); }
+}
+
+/// Text of a control on the page, or nothing when that control is not built yet.
+fn mounted_text(parent: HWND, id: i32) -> Option<String> {
+    let hwnd = child(parent, id).ok()?;
+    if hwnd.0.is_null() {
+        None
+    } else {
+        Some(get_text(hwnd))
+    }
 }
 
 fn child_id(hwnd: HWND) -> i32 {
@@ -5568,6 +5782,63 @@ mod tests {
         assert!(!can_scroll(0, 2, 4, 0, true));
         assert!(!can_scroll(0, 2, 4, 0, false));
         assert!(!can_scroll(0, 0, 0, 0, false));
+    }
+
+    #[test]
+    fn a_short_page_scrolls_as_one_sheet() {
+        let content = 4000;
+        let view = 700;
+        assert_eq!(band_origin_for(0, view, content, BAND_LIMIT, BAND_EDGE), 0);
+        assert!(band_covers(0, view, content, 0, BAND_LIMIT, BAND_EDGE));
+        assert!(band_covers(content - view, view, content, 0, BAND_LIMIT, BAND_EDGE));
+        let (y, h) = sheet_place(300, 0, content, view, BAND_LIMIT);
+        assert_eq!((y, h), (-300, content));
+    }
+
+    #[test]
+    fn boxes_past_the_first_band_appear_once_scrolled_there() {
+        let y = BAND_LIMIT + 50;
+        assert!(!control_in_band(y, 0, BAND_LIMIT));
+        let view = 700;
+        let content = y + 5000;
+        let origin = band_origin_for(y, view, content, BAND_LIMIT, BAND_EDGE);
+        assert!(band_covers(y, view, content, origin, BAND_LIMIT, BAND_EDGE));
+        assert!(control_in_band(y, origin, BAND_LIMIT));
+        let relative = y - origin;
+        let (sheet_y, sheet_h) = sheet_place(y, origin, content, view, BAND_LIMIT);
+        assert!(relative >= 0 && relative < sheet_h);
+        assert!(sheet_y > -32_768 && sheet_h < 32_767);
+    }
+
+    #[test]
+    fn a_long_page_keeps_the_visible_boxes_inside_the_window_limit() {
+        let content = 500_000;
+        for &view in &[400, 720, 1400, 2500] {
+            let mut origin = 0;
+            let mut scroll = 0;
+            let max_scroll = content - view;
+            while scroll <= max_scroll {
+                if !band_covers(scroll, view, content, origin, BAND_LIMIT, BAND_EDGE) {
+                    origin = band_origin_for(scroll, view, content, BAND_LIMIT, BAND_EDGE);
+                    assert!(
+                        band_covers(scroll, view, content, origin, BAND_LIMIT, BAND_EDGE),
+                        "scroll {scroll} view {view} origin {origin}"
+                    );
+                }
+                let (sheet_y, sheet_h) = sheet_place(scroll, origin, content, view, BAND_LIMIT);
+                assert!((1..=30_000).contains(&sheet_h), "sheet height {sheet_h}");
+                assert!((-30_000..=0).contains(&sheet_y), "sheet y {sheet_y}");
+                let samples = [scroll, (scroll + view - 1).min(content - 1)];
+                for y in samples {
+                    assert!(control_in_band(y, origin, BAND_LIMIT), "y {y} origin {origin} scroll {scroll}");
+                    let relative = y - origin;
+                    assert!(relative >= 0 && relative < sheet_h, "relative {relative} sheet {sheet_h}");
+                    // The window can sit well down a tall desktop. The box still has to land under 32767.
+                    assert!(relative + 8_000 < 32_767, "screen y {}", relative + 8_000);
+                }
+                scroll += 80;
+            }
+        }
     }
 
     #[test]
