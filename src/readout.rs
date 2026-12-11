@@ -196,57 +196,92 @@ fn time_left_from_history(job: &Job) -> Option<f64> {
 /// Download speed as an exponentially weighted average with a time constant of `tau`
 /// seconds, weighted by the real time between samples. Older samples fade out
 /// gradually, so a slow patch does not drop out of the average all at once.
+///
+/// The first value is a plain average over `warmup` seconds of downloading. Those
+/// seconds add up across pauses, so a run of short items still gets a value.
+///
+/// A gap of up to `hold` seconds with no new bytes is not counted as zero speed
+/// yet. Downloads arrive in bursts (chunks, fragments), so a short gap is usually
+/// followed by a catch-up. When the bytes move again the whole gap is averaged in
+/// at once, which comes to the same speed without the dip in between. A gap longer
+/// than `hold` is a real stall and starts pulling the speed down.
 pub struct SmoothRate {
     tau: f64,
+    warmup: f64,
+    hold: f64,
     rate: Option<f64>,
+    /// The sample the next one is measured from.
     last: Option<(f64, u64)>,
-    warm: Option<(f64, u64)>,
+    /// When the byte count last went up.
+    moved_at: f64,
+    /// Seconds and bytes measured before the first value.
+    warm_time: f64,
+    warm_bytes: f64,
 }
 
 impl SmoothRate {
     pub fn new(tau: f64) -> Self {
-        Self { tau, rate: None, last: None, warm: None }
+        Self { tau, warmup: 1.0, hold: 0.0, rate: None, last: None, moved_at: 0.0, warm_time: 0.0, warm_bytes: 0.0 }
+    }
+
+    /// Seconds of downloading to average before the first value.
+    pub fn warming(mut self, seconds: f64) -> Self {
+        self.warmup = seconds.max(0.0);
+        self
+    }
+
+    /// Longest gap without new bytes that is not yet counted as a slowdown.
+    pub fn holding(mut self, seconds: f64) -> Self {
+        self.hold = seconds.max(0.0);
+        self
     }
 
     pub fn clear(&mut self) {
-        *self = Self::new(self.tau);
+        *self = Self::new(self.tau).warming(self.warmup).holding(self.hold);
     }
 
-    /// `paused`: the app is in its pause between items. Nothing downloads then, so the
-    /// time is left out instead of pulling the speed toward zero.
+    /// `paused`: nothing is downloading now (the app's pause between items, yt-dlp
+    /// starting up or merging, a convert). That time is left out instead of pulling
+    /// the speed toward zero.
     pub fn push(&mut self, at: f64, bytes: u64, paused: bool) {
         if paused {
             self.last = None;
-            self.warm = None;
             return;
         }
         let Some((last_at, last_bytes)) = self.last else {
             self.last = Some((at, bytes));
-            self.warm = Some((at, bytes));
+            self.moved_at = at;
             return;
         };
         if bytes < last_bytes {
             // The total went down (a failed item's bytes were dropped). Measure from here.
             self.last = Some((at, bytes));
-            self.warm = Some((at, bytes));
+            self.moved_at = at;
             return;
         }
         let dt = at - last_at;
         if dt <= 0.0 {
             return;
         }
+        if bytes == last_bytes && at - self.moved_at < self.hold {
+            // A short gap. Wait for the next burst before counting it.
+            return;
+        }
+        if bytes > last_bytes {
+            self.moved_at = at;
+        }
         self.last = Some((at, bytes));
+        let got = (bytes - last_bytes) as f64;
         match self.rate {
             None => {
-                // The first value is a plain average over at least a second.
-                if let Some((warm_at, warm_bytes)) = self.warm {
-                    if at - warm_at >= 1.0 {
-                        self.rate = Some(bytes.saturating_sub(warm_bytes) as f64 / (at - warm_at));
-                    }
+                self.warm_time += dt;
+                self.warm_bytes += got;
+                if self.warm_time >= self.warmup.max(f64::MIN_POSITIVE) {
+                    self.rate = Some(self.warm_bytes / self.warm_time);
                 }
             }
             Some(rate) => {
-                let now = (bytes - last_bytes) as f64 / dt;
+                let now = got / dt;
                 let alpha = 1.0 - (-dt / self.tau).exp();
                 self.rate = Some(rate + alpha * (now - rate));
             }
@@ -259,25 +294,31 @@ impl SmoothRate {
 }
 
 /// Time left as shown. The estimate is worked out every `EVERY` seconds. In between the
-/// shown value counts down by the clock, and it eases toward the newest estimate rather
-/// than jumping: each tick closes part of the gap. When the estimate grew, the shown
-/// value only counts down more slowly; it never counts up. It jumps straight to the
-/// estimate the first time, when an item finishes, and when the gap is over half.
+/// shown value counts down by the clock and glides toward the newest estimate rather
+/// than jumping. Only the first estimate is shown as is.
+///
+/// When the estimate is lower, the shown value counts down faster until it gets there.
+/// When it is higher, the shown value counts down more slowly. Only when it is far
+/// higher (more than half again, as when a download stalls or slows for good) does
+/// the shown value climb, gradually, until it is within a tenth of the estimate.
 pub struct Countdown {
     shown: Option<f64>,
     target: Option<(f64, f64)>,
     tick_at: f64,
     math_at: Option<f64>,
     left: u32,
+    climbing: bool,
 }
 
 impl Countdown {
     pub const EVERY: f64 = 5.0;
-    /// Seconds for most of a gap to close.
+    /// Seconds for most of a gap to close when the estimate is lower.
     pub const EASE: f64 = 3.0;
+    /// Seconds for most of a gap to close when the shown value has to climb.
+    pub const RISE: f64 = 8.0;
 
     pub fn new() -> Self {
-        Self { shown: None, target: None, tick_at: 0.0, math_at: None, left: 0 }
+        Self { shown: None, target: None, tick_at: 0.0, math_at: None, left: 0, climbing: false }
     }
 
     pub fn due(&self, now: f64, left: u32) -> bool {
@@ -290,31 +331,27 @@ impl Countdown {
     /// New math. None (not enough to go on) keeps counting down what is shown.
     pub fn sync(&mut self, now: f64, left: u32, estimate: Option<f64>) {
         self.tick(now);
-        let item_done = self.math_at.is_some() && left != self.left;
         self.math_at = Some(now);
         self.left = left;
         let Some(estimate) = estimate.filter(|s| s.is_finite() && *s >= 0.0) else {
             return;
         };
         self.target = Some((now, estimate));
-        let snap = match self.shown {
-            None => true,
-            Some(shown) => item_done || (estimate - shown).abs() > 0.5 * shown.max(1.0),
-        };
-        if snap {
+        if self.shown.is_none() {
             self.shown = Some(estimate);
         }
     }
 
-    /// Keep the shown time still. Converting a file does not change how long the
-    /// downloads still to come will take, so the number must not run down and
-    /// then jump back when the file is done.
+    /// Keep the shown time still. Nothing is downloading (a file is converting, or
+    /// yt-dlp is starting up or merging), and Time left only counts download time and
+    /// pauses, so the number must not run down and then climb back. The newest
+    /// estimate is kept, and stays put too, for when the countdown goes on.
     pub fn hold(&mut self, now: f64) {
+        let dt = (now - self.tick_at).max(0.0);
         self.tick_at = now;
-        if let Some(shown) = self.shown {
-            self.target = Some((now, shown));
+        if let Some((at, value)) = self.target {
+            self.target = Some((at + dt, value));
         }
-        self.math_at = Some(now);
     }
 
     /// Move the shown value on to `now`.
@@ -327,11 +364,21 @@ impl Countdown {
         let target = (value - (now - at)).max(0.0);
         let mut next = shown - dt;
         let gap = target - next;
-        let mut step = gap * (1.0 - (-dt / Self::EASE).exp());
-        if step > 0.0 {
-            // Slow the countdown down, but keep it going down.
-            step = step.min(dt * 0.9);
+        let scale = shown.max(20.0);
+        if target - shown > 0.5 * scale {
+            self.climbing = true;
+        } else if target - shown < 0.1 * scale {
+            self.climbing = false;
         }
+        let step = if gap <= 0.0 {
+            gap * (1.0 - (-dt / Self::EASE).exp())
+        } else if self.climbing {
+            // Far too low: climb toward it a little at a time.
+            gap * (1.0 - (-dt / Self::RISE).exp())
+        } else {
+            // A little low: slow the countdown down, but keep it going down.
+            (gap * (1.0 - (-dt / Self::EASE).exp())).min(dt * 0.9)
+        };
         next += step;
         self.shown = Some(next.max(0.0));
     }
@@ -611,19 +658,137 @@ mod tests {
     }
 
     #[test]
-    fn countdown_jumps_on_a_huge_gap_or_an_item_finishing() {
+    fn countdown_glides_instead_of_jumping() {
         let mut eta = Countdown::new();
+        // The first estimate is shown as is.
         eta.sync(0.0, 3, Some(100.0));
-        eta.sync(5.0, 3, Some(300.0));
-        assert_eq!(eta.show(), Some(300.0));
-        assert!(eta.due(5.5, 2));
-        eta.sync(5.5, 2, Some(250.0));
-        assert_eq!(eta.show(), Some(250.0));
+        assert_eq!(eta.show(), Some(100.0));
+        // An item finishing with a much lower estimate: no jump, it counts down faster.
+        tick_through(&mut eta, 0.0, 5.0);
+        assert!(eta.due(5.0, 2));
+        eta.sync(5.0, 2, Some(40.0));
+        assert!((eta.show().unwrap() - 95.0).abs() < 1e-6);
+        let seen = tick_through(&mut eta, 5.0, 25.0);
+        assert!(seen.windows(2).all(|w| w[1] < w[0]));
+        assert!(seen.windows(2).all(|w| w[0] - w[1] < 3.5), "{seen:?}");
+        // 40 at 5 s is 20 at 25 s.
+        assert!((seen.last().unwrap() - 20.0).abs() < 0.5, "{}", seen.last().unwrap());
         // No estimate: keeps counting down.
-        eta.sync(6.0, 2, None);
-        assert!((eta.show().unwrap() - 249.5).abs() < 1e-6);
+        let before = eta.show().unwrap();
+        eta.sync(25.5, 2, None);
+        assert!((eta.show().unwrap() - (before - 0.5)).abs() < 0.2);
         eta.tick(10_000.0);
         assert_eq!(eta.show(), Some(0.0));
+    }
+
+    #[test]
+    fn countdown_climbs_gradually_when_far_too_low() {
+        let mut eta = Countdown::new();
+        eta.sync(0.0, 3, Some(100.0));
+        tick_through(&mut eta, 0.0, 5.0);
+        // A slowdown: the estimate is three times what is shown.
+        eta.sync(5.0, 3, Some(300.0));
+        assert!((eta.show().unwrap() - 95.0).abs() < 1e-6);
+        let seen = tick_through(&mut eta, 5.0, 35.0);
+        // Up a little at a time: no tenth of a second moves it more than 3 s.
+        assert!(seen.windows(2).all(|w| (w[1] - w[0]).abs() < 3.0), "{seen:?}");
+        assert!(seen[0] < 100.0);
+        // Once close, it counts down again. 300 at 5 s is 270 at 35 s.
+        let last = *seen.last().unwrap();
+        assert!(last > 240.0 && last < 271.0, "{last}");
+        let tail = &seen[seen.len() - 20..];
+        assert!(tail.windows(2).all(|w| w[1] < w[0]), "{tail:?}");
+    }
+
+    #[test]
+    fn countdown_holds_but_keeps_the_newest_estimate() {
+        let mut eta = Countdown::new();
+        eta.sync(0.0, 2, Some(100.0));
+        tick_through(&mut eta, 0.0, 5.0);
+        // Converting: the number stays at 95, and new math during it is kept for later.
+        eta.hold(5.0);
+        let mut t = 5.0;
+        while t < 20.0 - 1e-9 {
+            t += 0.1;
+            eta.hold(t);
+            if (t - 10.0).abs() < 0.05 {
+                eta.sync(t, 2, Some(80.0));
+                eta.hold(t);
+            }
+        }
+        assert!((eta.show().unwrap() - 95.0).abs() < 1e-6, "{:?}", eta.show());
+        // When downloading goes on, it heads for 80, not for 80 less the time held.
+        let seen = tick_through(&mut eta, 20.0, 40.0);
+        assert!((seen.last().unwrap() - 60.0).abs() < 0.5, "{}", seen.last().unwrap());
+    }
+
+    #[test]
+    fn time_left_speed_rides_out_bursts() {
+        // Bursts: 3 000 bytes in each first second, then 2 s with nothing.
+        // The speed readout's average (5 s) against the one Time left uses.
+        let mut readout = SmoothRate::new(5.0);
+        let mut steady = SmoothRate::new(15.0).warming(3.0).holding(3.0);
+        let mut bytes = 0;
+        for r in [&mut readout, &mut steady] {
+            r.push(0.0, 0, false);
+        }
+        let mut readout_seen = vec![];
+        let mut steady_seen = vec![];
+        for tenth in 1..=600 {
+            let t = tenth as f64 * 0.1;
+            if (tenth - 1) % 30 < 10 {
+                bytes += 300;
+            }
+            readout.push(t, bytes, false);
+            steady.push(t, bytes, false);
+            if t > 15.0 {
+                readout_seen.push(readout.rate().unwrap());
+                steady_seen.push(steady.rate().unwrap());
+            }
+        }
+        let low = steady_seen.iter().cloned().fold(f64::MAX, f64::min);
+        let high = steady_seen.iter().cloned().fold(f64::MIN, f64::max);
+        // About 1 000 bytes a second, and it never strays far from that.
+        assert!(low > 800.0 && high < 1_250.0, "{low} to {high}");
+        let readout_low = readout_seen.iter().cloned().fold(f64::MAX, f64::min);
+        let readout_high = readout_seen.iter().cloned().fold(f64::MIN, f64::max);
+        assert!(high - low < 0.5 * (readout_high - readout_low), "{} vs {}", high - low, readout_high - readout_low);
+    }
+
+    #[test]
+    fn smooth_rate_counts_a_long_stall() {
+        let mut rate = SmoothRate::new(5.0).holding(3.0);
+        rate.push(0.0, 0, false);
+        rate.push(1.0, 1_000, false);
+        assert_eq!(rate.rate(), Some(1_000.0));
+        // Under 3 s with nothing: no change yet.
+        rate.push(2.0, 1_000, false);
+        rate.push(3.5, 1_000, false);
+        assert_eq!(rate.rate(), Some(1_000.0));
+        // Past 3 s it falls, and keeps falling a little each second.
+        rate.push(4.5, 1_000, false);
+        let first = rate.rate().unwrap();
+        assert!(first < 1_000.0);
+        rate.push(5.5, 1_000, false);
+        assert!(rate.rate().unwrap() < first);
+    }
+
+    #[test]
+    fn smooth_rate_warms_up_across_pauses() {
+        // Short items: 1 s of download, then a pause. Three of them make 3 s of warm-up.
+        let mut rate = SmoothRate::new(15.0).warming(3.0);
+        let mut bytes = 0;
+        for item in 0..3 {
+            let start = item as f64 * 10.0;
+            rate.push(start, bytes, false);
+            bytes += 2_000;
+            rate.push(start + 1.0, bytes, false);
+            if item < 2 {
+                assert_eq!(rate.rate(), None);
+            }
+            rate.push(start + 2.0, bytes, true);
+        }
+        assert_eq!(rate.rate(), Some(2_000.0));
     }
 
     #[test]

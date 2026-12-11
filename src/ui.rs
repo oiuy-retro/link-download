@@ -307,8 +307,11 @@ struct App {
     rows: Vec<WorkRow>,
     list_hwnd: HWND,
     list_scroll: i32,
-    /// Download speed, smoothed over about five seconds. Speed and Time left both use it.
+    /// Download speed for the Speed readout, smoothed over about five seconds.
     rate: readout::SmoothRate,
+    /// Download speed for Time left: smoothed over about fifteen seconds, so bursts and
+    /// short gaps in the download barely move it.
+    eta_rate: readout::SmoothRate,
     eta: readout::Countdown,
     /// The active item that is converting, and when its convert started.
     converting: Option<(u64, f64)>,
@@ -950,6 +953,7 @@ impl App {
             list_hwnd: null,
             list_scroll: 0,
             rate: readout::SmoothRate::new(5.0),
+            eta_rate: readout::SmoothRate::new(15.0).warming(3.0).holding(3.0),
             eta: readout::Countdown::new(),
             converting: None,
             convert_total: 0.0,
@@ -3007,6 +3011,7 @@ impl App {
 
     fn reset_speed(&mut self) {
         self.rate.clear();
+        self.eta_rate.clear();
         self.eta = readout::Countdown::new();
         self.converting = None;
         self.convert_total = 0.0;
@@ -3110,7 +3115,15 @@ impl App {
         let active_now = live.rows.iter().find(|row| row.kind == RowKind::Active);
         // Converting adds no bytes, so leave it out of the speed or Time left shoots up.
         let converting = active_now.is_some_and(|row| row.convert > 0.0);
-        self.rate.push(at, bytes, waiting.is_some() || converting);
+        // Bytes are coming in for the active item: its download has started and is not
+        // complete. Before that yt-dlp is starting up and reading the page, and after it
+        // yt-dlp is merging the parts. Neither adds bytes, so both are left out of the
+        // speed, like the pause and the convert, and Time left holds still through them.
+        // Some sites report only a percent, with no byte counts, so a percent counts as started.
+        let downloading = active_now.is_some_and(|row| row.convert == 0.0 && (row.copied > 0 || row.fraction > 0.0) && row.fraction < 1.0);
+        self.rate.push(at, bytes, !downloading);
+        self.eta_rate.push(at, bytes, !downloading);
+        let idle = waiting.is_none() && !downloading;
         // Items pinned before the run starts count as done but took no time. Leave them out.
         if live.total == 0 {
             return;
@@ -3149,8 +3162,12 @@ impl App {
         // finished download drops out. After that, hold: syncing every frame would
         // keep counting the clock down, then the number would jump back.
         let refresh = self.eta.due(at, left) || convert_just_started;
+        if idle {
+            // Hold first, so new math taken now does not count down the time held.
+            self.eta.hold(at);
+        }
         if refresh {
-            let speed = self.rate.rate().filter(|speed| *speed > 0.0);
+            let speed = self.eta_rate.rate().filter(|speed| *speed > 0.0);
             let convert_avg = (self.convert_count > 0).then(|| self.convert_total / self.convert_count as f64);
             let download = active
                 .filter(|row| row.size > 0 && row.fraction < 1.0 && row.convert == 0.0)
@@ -3176,9 +3193,7 @@ impl App {
             };
             self.eta.sync(at, left, readout::time_left(&job));
         }
-        if converting {
-            self.eta.hold(at);
-        } else if !refresh {
+        if !idle && !refresh {
             self.eta.tick(at);
         }
     }
@@ -3202,7 +3217,7 @@ impl App {
         }
         let (speed, items) = speed_of(self);
         let left = live.rows.iter().filter(|row| matches!(row.kind, RowKind::Queued | RowKind::Active | RowKind::Waiting)).count();
-        // Counts down between the five-second updates in `track_speed`, easing toward each new one.
+        // Counts down between the five-second updates in `track_speed`, gliding toward each new one.
         let estimate = self.eta.show();
         let eta = if live.done || left == 0 {
             "—".to_string()
