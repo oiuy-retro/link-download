@@ -457,8 +457,7 @@ fn store_item(shared: &Arc<Shared>, ffmpeg: &Path, opts: &Options, row_id: u64, 
     }
     journal(&format!("saved {}", destination.display()));
     set_convert(shared, row_id, 1.0);
-    let size = fs::metadata(&destination).map(|meta| meta.len()).unwrap_or(0);
-    remove_done(shared, row_id, size);
+    remove_done(shared, row_id);
 }
 
 fn write_folder_cover(shared: &Shared, ffmpeg: &Path, group: &Group, dir: &Path) -> Result<(), String> {
@@ -1155,11 +1154,13 @@ fn already_saved(shared: &Shared, id: u64) {
     }
 }
 
-fn remove_done(shared: &Shared, id: u64, size: u64) {
+fn remove_done(shared: &Shared, id: u64) {
     let mut live = shared.live.lock().expect("live");
     if let Some(index) = live.rows.iter().position(|row| row.id == id) {
-        live.rows.remove(index);
-        live.banked_bytes = live.banked_bytes.saturating_add(size);
+        // Bank what was downloaded for it, not the saved file's size. The two differ
+        // after a convert, and a difference would show up as a burst of speed.
+        let row = live.rows.remove(index);
+        live.banked_bytes = live.banked_bytes.saturating_add(row.copied);
         live.current_bytes = 0;
         live.ok += 1;
     }
